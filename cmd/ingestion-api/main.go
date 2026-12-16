@@ -15,9 +15,13 @@ import (
 	"github.com/Nirvanjha2004/notification-engine/internal/config"
 	"github.com/Nirvanjha2004/notification-engine/internal/db"
 	appmw "github.com/Nirvanjha2004/notification-engine/internal/middleware"
+	"github.com/Nirvanjha2004/notification-engine/internal/queue"
 	"github.com/Nirvanjha2004/notification-engine/internal/repository"
 	"github.com/Nirvanjha2004/notification-engine/internal/template"
+	"github.com/Nirvanjha2004/notification-engine/internal/templatesvc"
 	"github.com/redis/go-redis/v9"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func main() {
@@ -48,9 +52,33 @@ func main() {
 		logger.Info("redis connected", "addr", cfg.RedisAddr)
 	}
 
+	var handlerOpts []api.HandlerOption
+
+	if cfg.TemplateServiceAddr != "" {
+		grpcConn, err := grpc.NewClient(cfg.TemplateServiceAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			logger.Warn("failed to dial template-svc; falling back to local renderer", "addr", cfg.TemplateServiceAddr, "error", err)
+		} else {
+			defer func() { _ = grpcConn.Close() }()
+			handlerOpts = append(handlerOpts, api.WithTemplateClient(templatesvc.NewClient(grpcConn)))
+			logger.Info("template-svc gRPC client configured", "addr", cfg.TemplateServiceAddr)
+		}
+	}
+
+	if cfg.RabbitMQURL != "" {
+		rmq, err := queue.Connect(cfg.RabbitMQURL)
+		if err != nil {
+			logger.Warn("rabbitmq not reachable at startup; notifications will persist to DB only", "error", err)
+		} else {
+			defer func() { _ = rmq.Close() }()
+			handlerOpts = append(handlerOpts, api.WithPublisher(rmq))
+			logger.Info("rabbitmq publisher connected")
+		}
+	}
+
 	store := repository.NewPostgresStore(pool)
 	renderer := template.NewLocalRenderer()
-	handler := api.NewHandler(store, renderer, logger)
+	handler := api.NewHandler(store, renderer, logger, handlerOpts...)
 	router := api.NewRouter(handler, logger, api.RouterOptions{
 		RateLimiter:      appmw.NewRateLimiter(rdb, cfg.RateLimitRPS, cfg.RateLimitBurst),
 		IdempotencyGuard: appmw.NewIdempotencyGuard(rdb, cfg.IdempotencyTTL, logger),

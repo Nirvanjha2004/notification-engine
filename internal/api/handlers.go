@@ -10,29 +10,52 @@ import (
 
 	"github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/Nirvanjha2004/notification-engine/internal/model"
+	"github.com/Nirvanjha2004/notification-engine/internal/queue"
 	"github.com/Nirvanjha2004/notification-engine/internal/repository"
 	"github.com/Nirvanjha2004/notification-engine/internal/template"
+	"github.com/Nirvanjha2004/notification-engine/internal/templatesvc"
 	"github.com/go-chi/chi/v5"
 	"github.com/oklog/ulid/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Handler holds dependencies for the Ingestion API HTTP handlers.
 type Handler struct {
-	store    repository.Store
-	renderer template.Renderer
-	logger   *slog.Logger
+	store          repository.Store
+	renderer       template.Renderer
+	templateClient templatesvc.TemplateServiceClient
+	publisher      queue.Publisher
+	logger         *slog.Logger
+}
+
+// HandlerOption configures optional Phase 3+ dependencies on Handler.
+type HandlerOption func(*Handler)
+
+// WithTemplateClient enables rendering templates via the gRPC Template Microservice.
+func WithTemplateClient(client templatesvc.TemplateServiceClient) HandlerOption {
+	return func(h *Handler) { h.templateClient = client }
+}
+
+// WithPublisher enables publishing queued notifications to RabbitMQ.
+func WithPublisher(pub queue.Publisher) HandlerOption {
+	return func(h *Handler) { h.publisher = pub }
 }
 
 // NewHandler creates a new HTTP Handler.
-func NewHandler(store repository.Store, renderer template.Renderer, logger *slog.Logger) *Handler {
+func NewHandler(store repository.Store, renderer template.Renderer, logger *slog.Logger, opts ...HandlerOption) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handler{
+	h := &Handler{
 		store:    store,
 		renderer: renderer,
 		logger:   logger,
 	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
 }
 
 type upsertTemplateRequest struct {
@@ -200,29 +223,53 @@ func (h *Handler) CreateNotification(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if req.TemplateID != "" {
-		tpl, err := h.store.GetTemplateByID(r.Context(), req.TemplateID)
-		if err != nil {
-			if errors.Is(err, repository.ErrNotFound) {
-				writeJSON(w, http.StatusNotFound, errorResponse{Error: fmt.Sprintf("template %q not found", req.TemplateID)})
+		if h.templateClient != nil {
+			resp, err := h.templateClient.RenderTemplate(r.Context(), &templatesvc.RenderTemplateRequest{
+				TemplateID: req.TemplateID,
+				Channel:    string(req.Channel),
+				Variables:  req.Variables,
+			})
+			if err != nil {
+				switch status.Code(err) {
+				case codes.NotFound:
+					writeJSON(w, http.StatusNotFound, errorResponse{Error: status.Convert(err).Message()})
+				case codes.InvalidArgument:
+					writeJSON(w, http.StatusBadRequest, errorResponse{Error: status.Convert(err).Message()})
+				default:
+					h.logger.Error("template-svc gRPC call failed", "error", err, "template_id", req.TemplateID)
+					writeJSON(w, http.StatusBadGateway, errorResponse{Error: "template service unavailable"})
+				}
 				return
 			}
-			h.logger.Error("failed to load template", "error", err, "template_id", req.TemplateID)
-			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to load template"})
-			return
-		}
-		if tpl.Channel != req.Channel {
-			writeJSON(w, http.StatusBadRequest, errorResponse{
-				Error: fmt.Sprintf("template %q is for channel %q, not %q", tpl.ID, tpl.Channel, req.Channel),
-			})
-			return
-		}
+			renderedSubject = resp.Subject
+			renderedBody = resp.Body
+			idCopy := resp.TemplateID
+			templateIDPtr = &idCopy
+		} else {
+			tpl, err := h.store.GetTemplateByID(r.Context(), req.TemplateID)
+			if err != nil {
+				if errors.Is(err, repository.ErrNotFound) {
+					writeJSON(w, http.StatusNotFound, errorResponse{Error: fmt.Sprintf("template %q not found", req.TemplateID)})
+					return
+				}
+				h.logger.Error("failed to load template", "error", err, "template_id", req.TemplateID)
+				writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to load template"})
+				return
+			}
+			if tpl.Channel != req.Channel {
+				writeJSON(w, http.StatusBadRequest, errorResponse{
+					Error: fmt.Sprintf("template %q is for channel %q, not %q", tpl.ID, tpl.Channel, req.Channel),
+				})
+				return
+			}
 
-		renderedSubject, renderedBody, err = h.renderer.Render(tpl.SubjectTemplate, tpl.BodyTemplate, req.Variables)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
-			return
+			renderedSubject, renderedBody, err = h.renderer.Render(tpl.SubjectTemplate, tpl.BodyTemplate, req.Variables)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+				return
+			}
+			templateIDPtr = &tpl.ID
 		}
-		templateIDPtr = &tpl.ID
 	} else {
 		var err error
 		renderedSubject, renderedBody, err = h.renderer.Render(req.Subject, req.Body, req.Variables)
@@ -276,6 +323,23 @@ func (h *Handler) CreateNotification(w http.ResponseWriter, r *http.Request) {
 		h.logger.Error("failed to create notification", "error", err)
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to queue notification"})
 		return
+	}
+
+	if h.publisher != nil {
+		job := queue.Job{
+			NotificationID: created.ID,
+			Channel:        created.Channel,
+			Recipient:      created.Recipient,
+			Subject:        renderedSubject,
+			Body:           renderedBody,
+			Attempt:        1,
+			MaxRetries:     5,
+		}
+		if pubErr := h.publisher.Publish(r.Context(), job); pubErr != nil {
+			h.logger.Error("failed to publish notification to RabbitMQ", "error", pubErr, "notification_id", created.ID)
+			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "failed to enqueue notification"})
+			return
+		}
 	}
 
 	h.logger.Info("notification queued",

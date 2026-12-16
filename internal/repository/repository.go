@@ -30,6 +30,8 @@ type NotificationStore interface {
 	CreateNotification(ctx context.Context, n *model.Notification) (*model.Notification, error)
 	GetNotificationByID(ctx context.Context, id string) (*model.Notification, error)
 	GetNotificationByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error)
+	UpdateNotificationStatus(ctx context.Context, id string, status model.NotificationStatus, retryCount int) error
+	RecordDeliveryAttempt(ctx context.Context, attempt *model.DeliveryAttempt) error
 	Ping(ctx context.Context) error
 }
 
@@ -287,4 +289,41 @@ func (s *PostgresStore) GetNotificationByIdempotencyKey(ctx context.Context, key
 	}
 	out.Attempts = make([]model.DeliveryAttempt, 0)
 	return &out, nil
+}
+
+// UpdateNotificationStatus updates the status and retry_count of a notification.
+func (s *PostgresStore) UpdateNotificationStatus(ctx context.Context, id string, status model.NotificationStatus, retryCount int) error {
+	const query = `
+		UPDATE notifications
+		SET status = $2, retry_count = $3, updated_at = NOW()
+		WHERE id = $1
+	`
+	tag, err := s.pool.Exec(ctx, query, id, status, retryCount)
+	if err != nil {
+		return fmt.Errorf("update notification status: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RecordDeliveryAttempt inserts a delivery attempt audit row.
+func (s *PostgresStore) RecordDeliveryAttempt(ctx context.Context, attempt *model.DeliveryAttempt) error {
+	const query = `
+		INSERT INTO delivery_attempts (notification_id, attempt_number, provider_status_code, error_message, latency_ms)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, attempted_at
+	`
+	err := s.pool.QueryRow(ctx, query,
+		attempt.NotificationID,
+		attempt.AttemptNumber,
+		attempt.ProviderStatusCode,
+		attempt.ErrorMessage,
+		attempt.LatencyMs,
+	).Scan(&attempt.ID, &attempt.AttemptedAt)
+	if err != nil {
+		return fmt.Errorf("record delivery attempt: %w", err)
+	}
+	return nil
 }

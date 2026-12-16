@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package template.v1;
+
+option go_package = "github.com/Nirvanjha2004/notification-engine/internal/templatesvc;templatesvc";
+
+// TemplateService renders reusable notification templates with caller-supplied variables.
+service TemplateService {
+  rpc RenderTemplate(RenderTemplateRequest) returns (RenderTemplateResponse);
+}
+
+message RenderTemplateRequest {
+  string template_id = 1;
+  string channel = 2;
+  map<string, string> variables = 3;
+}
+
+message RenderTemplateResponse {
+  string template_id = 1;
+  string subject = 2;
+  string body = 3;
+}

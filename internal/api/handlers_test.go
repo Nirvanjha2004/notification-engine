@@ -115,6 +115,30 @@ func (m *memoryStore) GetNotificationByIdempotencyKey(_ context.Context, key str
 	return &cp, nil
 }
 
+func (m *memoryStore) UpdateNotificationStatus(_ context.Context, id string, status model.NotificationStatus, retryCount int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.notifications[id]
+	if !ok {
+		return repository.ErrNotFound
+	}
+	n.Status = status
+	n.RetryCount = retryCount
+	n.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (m *memoryStore) RecordDeliveryAttempt(_ context.Context, attempt *model.DeliveryAttempt) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.notifications[attempt.NotificationID]
+	if !ok {
+		return repository.ErrNotFound
+	}
+	n.Attempts = append(n.Attempts, *attempt)
+	return nil
+}
+
 func newTestRouter() http.Handler {
 	store := newMemoryStore()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
