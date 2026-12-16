@@ -9,7 +9,7 @@ See [`PRD.md`](./PRD.md) for the full product requirements, architecture diagram
 - [x] **Phase 1:** Core Ingestion API, PostgreSQL schema & migrations, Docker Compose local infrastructure (`PostgreSQL`, `Redis`, `RabbitMQ`, `MailHog`)
 - [x] **Phase 2:** Redis Protection Gate (Idempotency & Token-Bucket Rate Limiting)
 - [x] **Phase 3:** Microservices Split (gRPC Template Service + RabbitMQ Goroutine Workers)
-- [ ] **Phase 4:** Fault Tolerance (Exponential Backoff + Dead-Letter Queue + Replay)
+- [x] **Phase 4:** Fault Tolerance (Exponential Backoff + Dead-Letter Queue + Replay)
 - [ ] **Phase 5:** Multi-stage Dockerfiles, Kubernetes (HPA), Prometheus/Grafana, k6 Benchmarks
 
 ## Project Structure

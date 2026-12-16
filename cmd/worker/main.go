@@ -41,8 +41,12 @@ func main() {
 
 	store := repository.NewPostgresStore(pool)
 	workerPool := worker.NewPool(worker.PoolConfig{
-		Concurrency: cfg.WorkerConcurrency,
-		Store:       store,
+		Concurrency:  cfg.WorkerConcurrency,
+		Store:        store,
+		Publisher:    rmq,
+		MaxRetries:   5,
+		BaseBackoff:  2 * time.Second,
+		JitterFactor: 0.2,
 		Senders: map[model.Channel]worker.Sender{
 			model.ChannelEmail:   worker.NewSMTPSender(cfg.SMTPHost, cfg.SMTPFrom),
 			model.ChannelSMS:     worker.NewSMSSender(cfg.SMSGatewayURL, 3*time.Second),

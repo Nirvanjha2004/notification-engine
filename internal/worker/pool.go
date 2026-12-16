@@ -17,20 +17,28 @@ type WorkerStore interface {
 	RecordDeliveryAttempt(ctx context.Context, attempt *model.DeliveryAttempt) error
 }
 
-// PoolConfig configures a goroutine WorkerPool.
+// PoolConfig configures a goroutine WorkerPool with exponential backoff and DLQ routing.
 type PoolConfig struct {
-	Concurrency int
-	Store       WorkerStore
-	Senders     map[model.Channel]Sender
-	Logger      *slog.Logger
+	Concurrency  int
+	Store        WorkerStore
+	Publisher    queue.Publisher
+	Senders      map[model.Channel]Sender
+	MaxRetries   int
+	BaseBackoff  time.Duration
+	JitterFactor float64
+	Logger       *slog.Logger
 }
 
 // Pool processes notification jobs concurrently across N goroutines.
 type Pool struct {
-	concurrency int
-	store       WorkerStore
-	senders     map[model.Channel]Sender
-	logger      *slog.Logger
+	concurrency  int
+	store        WorkerStore
+	publisher    queue.Publisher
+	senders      map[model.Channel]Sender
+	maxRetries   int
+	baseBackoff  time.Duration
+	jitterFactor float64
+	logger       *slog.Logger
 }
 
 // NewPool creates a configured WorkerPool.
@@ -38,14 +46,27 @@ func NewPool(cfg PoolConfig) *Pool {
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 50
 	}
+	if cfg.MaxRetries <= 0 {
+		cfg.MaxRetries = 5
+	}
+	if cfg.BaseBackoff <= 0 {
+		cfg.BaseBackoff = 2 * time.Second
+	}
+	if cfg.JitterFactor < 0 {
+		cfg.JitterFactor = 0.2
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	return &Pool{
-		concurrency: cfg.Concurrency,
-		store:       cfg.Store,
-		senders:     cfg.Senders,
-		logger:      cfg.Logger,
+		concurrency:  cfg.Concurrency,
+		store:        cfg.Store,
+		publisher:    cfg.Publisher,
+		senders:      cfg.Senders,
+		maxRetries:   cfg.MaxRetries,
+		baseBackoff:  cfg.BaseBackoff,
+		jitterFactor: cfg.JitterFactor,
+		logger:       cfg.Logger,
 	}
 }
 
@@ -54,7 +75,7 @@ func (p *Pool) Run(ctx context.Context, jobs <-chan queue.Job) {
 	var wg sync.WaitGroup
 	for i := 0; i < p.concurrency; i++ {
 		wg.Add(1)
-		go func(workerID int) {
+		go func() {
 			defer wg.Done()
 			for {
 				select {
@@ -67,70 +88,111 @@ func (p *Pool) Run(ctx context.Context, jobs <-chan queue.Job) {
 					_ = p.ProcessJob(ctx, job)
 				}
 			}
-		}(i + 1)
+		}()
 	}
 	wg.Wait()
 }
 
-// ProcessJob executes a single delivery attempt for a job.
+// ProcessJob executes delivery with exponential backoff + jitter retries and DLQ routing on exhaustion.
 func (p *Pool) ProcessJob(ctx context.Context, job queue.Job) error {
 	sender, ok := p.senders[job.Channel]
 	if !ok {
 		return fmt.Errorf("no sender configured for channel %q", job.Channel)
 	}
 
-	attemptNum := job.Attempt
-	if attemptNum <= 0 {
-		attemptNum = 1
+	maxAttempts := job.MaxRetries
+	if maxAttempts <= 0 {
+		maxAttempts = p.maxRetries
+	}
+	startAttempt := job.Attempt
+	if startAttempt <= 0 {
+		startAttempt = 1
 	}
 
-	if p.store != nil {
-		_ = p.store.UpdateNotificationStatus(ctx, job.NotificationID, model.StatusProcessing, attemptNum-1)
-	}
+	var lastErr error
+	for attempt := startAttempt; attempt <= maxAttempts; attempt++ {
+		job.Attempt = attempt
 
-	start := time.Now()
-	statusCode, err := sender.Send(ctx, job)
-	latencyMs := int(time.Since(start).Milliseconds())
+		if p.store != nil {
+			_ = p.store.UpdateNotificationStatus(ctx, job.NotificationID, model.StatusProcessing, attempt-1)
+		}
 
-	var statusPtr *int
-	if statusCode > 0 {
-		code := statusCode
-		statusPtr = &code
-	}
+		start := time.Now()
+		statusCode, err := sender.Send(ctx, job)
+		latencyMs := int(time.Since(start).Milliseconds())
 
-	errMsg := ""
-	if err != nil {
-		errMsg = err.Error()
-	}
+		var statusPtr *int
+		if statusCode > 0 {
+			code := statusCode
+			statusPtr = &code
+		}
 
-	if p.store != nil {
-		_ = p.store.RecordDeliveryAttempt(ctx, &model.DeliveryAttempt{
-			NotificationID:     job.NotificationID,
-			AttemptNumber:      attemptNum,
-			ProviderStatusCode: statusPtr,
-			ErrorMessage:       errMsg,
-			LatencyMs:          latencyMs,
-		})
-	}
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
 
-	if err != nil {
+		if p.store != nil {
+			_ = p.store.RecordDeliveryAttempt(ctx, &model.DeliveryAttempt{
+				NotificationID:     job.NotificationID,
+				AttemptNumber:      attempt,
+				ProviderStatusCode: statusPtr,
+				ErrorMessage:       errMsg,
+				LatencyMs:          latencyMs,
+			})
+		}
+
+		if err == nil {
+			if p.store != nil {
+				_ = p.store.UpdateNotificationStatus(ctx, job.NotificationID, model.StatusDelivered, attempt-1)
+			}
+			p.logger.Info("notification delivered",
+				"notification_id", job.NotificationID,
+				"channel", job.Channel,
+				"attempt", attempt,
+				"latency_ms", latencyMs,
+			)
+			return nil
+		}
+
+		lastErr = err
 		p.logger.Warn("delivery attempt failed",
 			"notification_id", job.NotificationID,
 			"channel", job.Channel,
-			"attempt", attemptNum,
+			"attempt", attempt,
+			"max_attempts", maxAttempts,
 			"status_code", statusCode,
 			"error", err,
 		)
-		return err
+
+		if attempt < maxAttempts {
+			delay := BackoffDelay(p.baseBackoff, attempt, p.jitterFactor)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
 
+	// Exhausted all retries -> mark FAILED_DLQ and route to Dead-Letter Queue.
 	if p.store != nil {
-		_ = p.store.UpdateNotificationStatus(ctx, job.NotificationID, model.StatusDelivered, attemptNum-1)
+		_ = p.store.UpdateNotificationStatus(ctx, job.NotificationID, model.StatusFailedDLQ, maxAttempts)
 	}
-	p.logger.Info("notification delivered",
+	if p.publisher != nil {
+		if dlqErr := p.publisher.PublishDLQ(ctx, job); dlqErr != nil {
+			p.logger.Error("failed to publish exhausted job to DLQ",
+				"notification_id", job.NotificationID,
+				"error", dlqErr,
+			)
+		}
+	}
+	p.logger.Error("notification moved to DLQ after exhausting retries",
 		"notification_id", job.NotificationID,
 		"channel", job.Channel,
-		"latency_ms", latencyMs,
+		"attempts", maxAttempts,
 	)
-	return nil
+	return lastErr
 }

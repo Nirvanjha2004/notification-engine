@@ -45,6 +45,7 @@ func NewRouter(h *Handler, logger *slog.Logger, opts ...RouterOptions) http.Hand
 
 		r.With(optionalMiddleware(opt.IdempotencyGuard)).Post("/notifications", h.CreateNotification)
 		r.Get("/notifications/{notification_id}", h.GetNotification)
+		r.Post("/notifications/{notification_id}/replay", h.ReplayNotification)
 	})
 
 	return r

@@ -371,6 +371,66 @@ func (h *Handler) GetNotification(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, notif)
 }
 
+// ReplayNotification handles POST /api/v1/notifications/{notification_id}/replay.
+// It resets a FAILED_DLQ notification back to QUEUED and republishes it to RabbitMQ.
+func (h *Handler) ReplayNotification(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "notification_id")
+	notif, err := h.store.GetNotificationByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, errorResponse{Error: "notification not found"})
+			return
+		}
+		h.logger.Error("failed to fetch notification for replay", "error", err, "notification_id", id)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to fetch notification"})
+		return
+	}
+
+	if notif.Status != model.StatusFailedDLQ {
+		writeJSON(w, http.StatusConflict, errorResponse{
+			Error: fmt.Sprintf("notification %q has status %q; only FAILED_DLQ notifications can be replayed", notif.ID, notif.Status),
+		})
+		return
+	}
+
+	var rendered model.RenderedPayload
+	if err := json.Unmarshal(notif.RenderedPayload, &rendered); err != nil {
+		h.logger.Error("failed to decode rendered_payload for replay", "error", err, "notification_id", id)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "corrupted notification payload"})
+		return
+	}
+
+	if err := h.store.UpdateNotificationStatus(r.Context(), notif.ID, model.StatusQueued, 0); err != nil {
+		h.logger.Error("failed to reset notification status for replay", "error", err, "notification_id", id)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to update notification status"})
+		return
+	}
+
+	if h.publisher != nil {
+		job := queue.Job{
+			NotificationID: notif.ID,
+			Channel:        notif.Channel,
+			Recipient:      notif.Recipient,
+			Subject:        rendered.Subject,
+			Body:           rendered.Body,
+			Attempt:        1,
+			MaxRetries:     5,
+		}
+		if pubErr := h.publisher.Publish(r.Context(), job); pubErr != nil {
+			h.logger.Error("failed to republish replayed notification", "error", pubErr, "notification_id", id)
+			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "failed to republish notification"})
+			return
+		}
+	}
+
+	h.logger.Info("dlq notification replayed", "notification_id", notif.ID, "channel", notif.Channel)
+	writeJSON(w, http.StatusAccepted, createNotificationResponse{
+		NotificationID: notif.ID,
+		Status:         model.StatusQueued,
+		Deduplicated:   false,
+	})
+}
+
 func decodeJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)) // 1 MiB limit
