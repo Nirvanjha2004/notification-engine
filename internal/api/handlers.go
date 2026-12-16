@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/Nirvanjha2004/notification-engine/internal/model"
 	"github.com/Nirvanjha2004/notification-engine/internal/repository"
 	"github.com/Nirvanjha2004/notification-engine/internal/template"
@@ -243,8 +244,13 @@ func (h *Handler) CreateNotification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	notifID, ok := middleware.NotificationIDFromContext(r.Context())
+	if !ok {
+		notifID = "ntf_" + ulid.Make().String()
+	}
+
 	notif := &model.Notification{
-		ID:              "ntf_" + ulid.Make().String(),
+		ID:              notifID,
 		IdempotencyKey:  idempotencyKey,
 		Channel:         req.Channel,
 		Recipient:       req.Recipient,

@@ -5,12 +5,24 @@ import (
 	"net/http"
 	"time"
 
+	appmw "github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
 
+// RouterOptions holds optional middleware attached to API routes.
+type RouterOptions struct {
+	RateLimiter      *appmw.RateLimiter
+	IdempotencyGuard *appmw.IdempotencyGuard
+}
+
 // NewRouter wires all HTTP routes and middleware for the Ingestion API.
-func NewRouter(h *Handler, logger *slog.Logger) http.Handler {
+func NewRouter(h *Handler, logger *slog.Logger, opts ...RouterOptions) http.Handler {
+	var opt RouterOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
@@ -23,15 +35,26 @@ func NewRouter(h *Handler, logger *slog.Logger) http.Handler {
 	r.Get("/readyz", h.Readyz)
 
 	r.Route("/api/v1", func(r chi.Router) {
+		if opt.RateLimiter != nil {
+			r.Use(opt.RateLimiter.Middleware())
+		}
+
 		r.Post("/templates", h.UpsertTemplate)
 		r.Get("/templates", h.ListTemplates)
 		r.Get("/templates/{template_id}", h.GetTemplate)
 
-		r.Post("/notifications", h.CreateNotification)
+		r.With(optionalMiddleware(opt.IdempotencyGuard)).Post("/notifications", h.CreateNotification)
 		r.Get("/notifications/{notification_id}", h.GetNotification)
 	})
 
 	return r
+}
+
+func optionalMiddleware(g *appmw.IdempotencyGuard) func(http.Handler) http.Handler {
+	if g == nil {
+		return func(next http.Handler) http.Handler { return next }
+	}
+	return g.Middleware()
 }
 
 func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {

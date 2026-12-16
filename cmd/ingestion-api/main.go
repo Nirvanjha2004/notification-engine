@@ -14,8 +14,10 @@ import (
 	"github.com/Nirvanjha2004/notification-engine/internal/api"
 	"github.com/Nirvanjha2004/notification-engine/internal/config"
 	"github.com/Nirvanjha2004/notification-engine/internal/db"
+	appmw "github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/Nirvanjha2004/notification-engine/internal/repository"
 	"github.com/Nirvanjha2004/notification-engine/internal/template"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -38,10 +40,21 @@ func main() {
 	}
 	logger.Info("database connected and migrations applied")
 
+	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
+	defer func() { _ = rdb.Close() }()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		logger.Warn("redis not reachable at startup; protection gate will fail-open until redis is up", "addr", cfg.RedisAddr, "error", err)
+	} else {
+		logger.Info("redis connected", "addr", cfg.RedisAddr)
+	}
+
 	store := repository.NewPostgresStore(pool)
 	renderer := template.NewLocalRenderer()
 	handler := api.NewHandler(store, renderer, logger)
-	router := api.NewRouter(handler, logger)
+	router := api.NewRouter(handler, logger, api.RouterOptions{
+		RateLimiter:      appmw.NewRateLimiter(rdb, cfg.RateLimitRPS, cfg.RateLimitBurst),
+		IdempotencyGuard: appmw.NewIdempotencyGuard(rdb, cfg.IdempotencyTTL, logger),
+	})
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.HTTPPort,

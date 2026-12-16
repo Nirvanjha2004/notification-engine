@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	appmw "github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/Nirvanjha2004/notification-engine/internal/model"
 	"github.com/Nirvanjha2004/notification-engine/internal/repository"
 	"github.com/Nirvanjha2004/notification-engine/internal/template"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 type memoryStore struct {
@@ -257,5 +260,75 @@ func TestValidationErrors(t *testing.T) {
 				t.Fatalf("got status %d, want %d; body=%s", rec.Code, tc.wantStatus, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestRouterWithRedisProtectionGate_50ConcurrentDuplicates(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	store := newMemoryStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := NewHandler(store, template.NewLocalRenderer(), logger)
+	router := NewRouter(h, logger, RouterOptions{
+		RateLimiter:      appmw.NewRateLimiter(rdb, 500, 500),
+		IdempotencyGuard: appmw.NewIdempotencyGuard(rdb, 24*time.Hour, logger),
+	})
+
+	const concurrency = 50
+	var (
+		wg        sync.WaitGroup
+		startGate = make(chan struct{})
+		mu        sync.Mutex
+		fresh     int
+		dedup     int
+		ids       = make(map[string]struct{})
+	)
+
+	payload := `{"channel":"sms","recipient":"+919876543210","body":"Your OTP is 482910"}`
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", bytes.NewBufferString(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-API-Key", "load_test_key")
+			req.Header.Set("Idempotency-Key", "otp_storm_key_001")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusAccepted {
+				t.Errorf("status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+				return
+			}
+			var resp createNotificationResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Errorf("unmarshal: %v", err)
+				return
+			}
+			mu.Lock()
+			ids[resp.NotificationID] = struct{}{}
+			if resp.Deduplicated {
+				dedup++
+			} else {
+				fresh++
+			}
+			mu.Unlock()
+		}()
+	}
+
+	close(startGate)
+	wg.Wait()
+
+	if len(store.notifications) != 1 {
+		t.Fatalf("expected exactly 1 persisted notification, got %d", len(store.notifications))
+	}
+	if len(ids) != 1 {
+		t.Fatalf("expected all 50 responses to share 1 notification_id, got %d distinct IDs", len(ids))
+	}
+	if fresh != 1 || dedup != concurrency-1 {
+		t.Fatalf("fresh=%d dedup=%d, want 1 and %d", fresh, dedup, concurrency-1)
 	}
 }
