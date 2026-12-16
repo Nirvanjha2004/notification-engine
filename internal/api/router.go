@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Nirvanjha2004/notification-engine/internal/metrics"
 	appmw "github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -14,6 +15,7 @@ import (
 type RouterOptions struct {
 	RateLimiter      *appmw.RateLimiter
 	IdempotencyGuard *appmw.IdempotencyGuard
+	Metrics          *metrics.Registry
 }
 
 // NewRouter wires all HTTP routes and middleware for the Ingestion API.
@@ -33,6 +35,9 @@ func NewRouter(h *Handler, logger *slog.Logger, opts ...RouterOptions) http.Hand
 
 	r.Get("/healthz", h.Healthz)
 	r.Get("/readyz", h.Readyz)
+	if opt.Metrics != nil {
+		r.Handle("/metrics", opt.Metrics.Handler())
+	}
 
 	r.Route("/api/v1", func(r chi.Router) {
 		if opt.RateLimiter != nil {

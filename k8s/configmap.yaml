@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notification-engine-config
+  namespace: notification-engine
+data:
+  HTTP_PORT: "8080"
+  LOG_LEVEL: "info"
+  REDIS_ADDR: "redis:6379"
+  RATE_LIMIT_RPS: "500"
+  RATE_LIMIT_BURST: "500"
+  IDEMPOTENCY_TTL: "24h"
+  TEMPLATE_SVC_PORT: "50051"
+  TEMPLATE_SVC_ADDR: "template-svc:50051"
+  WORKER_CONCURRENCY: "50"
+  SMTP_HOST: "mailhog:1025"
+  SMTP_FROM: "noreply@notification-engine.local"
+  SMS_GATEWAY_URL: "http://mock-sms:9090/sms"

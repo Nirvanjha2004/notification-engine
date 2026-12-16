@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Nirvanjha2004/notification-engine/internal/metrics"
 	"github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/Nirvanjha2004/notification-engine/internal/model"
 	"github.com/Nirvanjha2004/notification-engine/internal/queue"
@@ -26,6 +27,7 @@ type Handler struct {
 	renderer       template.Renderer
 	templateClient templatesvc.TemplateServiceClient
 	publisher      queue.Publisher
+	metrics        *metrics.Registry
 	logger         *slog.Logger
 }
 
@@ -40,6 +42,11 @@ func WithTemplateClient(client templatesvc.TemplateServiceClient) HandlerOption 
 // WithPublisher enables publishing queued notifications to RabbitMQ.
 func WithPublisher(pub queue.Publisher) HandlerOption {
 	return func(h *Handler) { h.publisher = pub }
+}
+
+// WithMetrics attaches a Prometheus metrics registry to the handler.
+func WithMetrics(reg *metrics.Registry) HandlerOption {
+	return func(h *Handler) { h.metrics = reg }
 }
 
 // NewHandler creates a new HTTP Handler.
@@ -341,6 +348,8 @@ func (h *Handler) CreateNotification(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	h.metrics.IncIngested(string(created.Channel), false)
 
 	h.logger.Info("notification queued",
 		"notification_id", created.ID,

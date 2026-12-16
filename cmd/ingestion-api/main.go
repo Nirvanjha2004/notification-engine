@@ -14,6 +14,7 @@ import (
 	"github.com/Nirvanjha2004/notification-engine/internal/api"
 	"github.com/Nirvanjha2004/notification-engine/internal/config"
 	"github.com/Nirvanjha2004/notification-engine/internal/db"
+	"github.com/Nirvanjha2004/notification-engine/internal/metrics"
 	appmw "github.com/Nirvanjha2004/notification-engine/internal/middleware"
 	"github.com/Nirvanjha2004/notification-engine/internal/queue"
 	"github.com/Nirvanjha2004/notification-engine/internal/repository"
@@ -76,12 +77,16 @@ func main() {
 		}
 	}
 
+	metricsReg := metrics.NewRegistry()
+	handlerOpts = append(handlerOpts, api.WithMetrics(metricsReg))
+
 	store := repository.NewPostgresStore(pool)
 	renderer := template.NewLocalRenderer()
 	handler := api.NewHandler(store, renderer, logger, handlerOpts...)
 	router := api.NewRouter(handler, logger, api.RouterOptions{
 		RateLimiter:      appmw.NewRateLimiter(rdb, cfg.RateLimitRPS, cfg.RateLimitBurst),
 		IdempotencyGuard: appmw.NewIdempotencyGuard(rdb, cfg.IdempotencyTTL, logger),
+		Metrics:          metricsReg,
 	})
 
 	srv := &http.Server{

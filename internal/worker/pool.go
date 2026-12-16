@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Nirvanjha2004/notification-engine/internal/metrics"
 	"github.com/Nirvanjha2004/notification-engine/internal/model"
 	"github.com/Nirvanjha2004/notification-engine/internal/queue"
 )
@@ -23,6 +24,7 @@ type PoolConfig struct {
 	Store        WorkerStore
 	Publisher    queue.Publisher
 	Senders      map[model.Channel]Sender
+	Metrics      *metrics.Registry
 	MaxRetries   int
 	BaseBackoff  time.Duration
 	JitterFactor float64
@@ -35,6 +37,7 @@ type Pool struct {
 	store        WorkerStore
 	publisher    queue.Publisher
 	senders      map[model.Channel]Sender
+	metrics      *metrics.Registry
 	maxRetries   int
 	baseBackoff  time.Duration
 	jitterFactor float64
@@ -63,6 +66,7 @@ func NewPool(cfg PoolConfig) *Pool {
 		store:        cfg.Store,
 		publisher:    cfg.Publisher,
 		senders:      cfg.Senders,
+		metrics:      cfg.Metrics,
 		maxRetries:   cfg.MaxRetries,
 		baseBackoff:  cfg.BaseBackoff,
 		jitterFactor: cfg.JitterFactor,
@@ -119,7 +123,9 @@ func (p *Pool) ProcessJob(ctx context.Context, job queue.Job) error {
 
 		start := time.Now()
 		statusCode, err := sender.Send(ctx, job)
-		latencyMs := int(time.Since(start).Milliseconds())
+		elapsed := time.Since(start)
+		latencyMs := int(elapsed.Milliseconds())
+		p.metrics.ObserveDeliveryDuration(string(job.Channel), elapsed)
 
 		var statusPtr *int
 		if statusCode > 0 {
@@ -146,6 +152,7 @@ func (p *Pool) ProcessJob(ctx context.Context, job queue.Job) error {
 			if p.store != nil {
 				_ = p.store.UpdateNotificationStatus(ctx, job.NotificationID, model.StatusDelivered, attempt-1)
 			}
+			p.metrics.IncDelivered(string(job.Channel), "delivered")
 			p.logger.Info("notification delivered",
 				"notification_id", job.NotificationID,
 				"channel", job.Channel,
@@ -166,6 +173,7 @@ func (p *Pool) ProcessJob(ctx context.Context, job queue.Job) error {
 		)
 
 		if attempt < maxAttempts {
+			p.metrics.IncRetry(string(job.Channel))
 			delay := BackoffDelay(p.baseBackoff, attempt, p.jitterFactor)
 			timer := time.NewTimer(delay)
 			select {
@@ -178,6 +186,7 @@ func (p *Pool) ProcessJob(ctx context.Context, job queue.Job) error {
 	}
 
 	// Exhausted all retries -> mark FAILED_DLQ and route to Dead-Letter Queue.
+	p.metrics.IncDelivered(string(job.Channel), "failed_dlq")
 	if p.store != nil {
 		_ = p.store.UpdateNotificationStatus(ctx, job.NotificationID, model.StatusFailedDLQ, maxAttempts)
 	}

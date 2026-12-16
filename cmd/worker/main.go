@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Nirvanjha2004/notification-engine/internal/config"
 	"github.com/Nirvanjha2004/notification-engine/internal/db"
+	"github.com/Nirvanjha2004/notification-engine/internal/metrics"
 	"github.com/Nirvanjha2004/notification-engine/internal/model"
 	"github.com/Nirvanjha2004/notification-engine/internal/queue"
 	"github.com/Nirvanjha2004/notification-engine/internal/repository"
@@ -39,11 +41,27 @@ func main() {
 	}
 	defer func() { _ = rmq.Close() }()
 
+	metricsReg := metrics.NewRegistry()
+	go func() {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", metricsReg.Handler())
+		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		})
+		metricsSrv := &http.Server{Addr: ":9091", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		logger.Info("worker metrics server listening", "addr", metricsSrv.Addr)
+		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Warn("worker metrics server stopped", "error", err)
+		}
+	}()
+
 	store := repository.NewPostgresStore(pool)
 	workerPool := worker.NewPool(worker.PoolConfig{
 		Concurrency:  cfg.WorkerConcurrency,
 		Store:        store,
 		Publisher:    rmq,
+		Metrics:      metricsReg,
 		MaxRetries:   5,
 		BaseBackoff:  2 * time.Second,
 		JitterFactor: 0.2,
