@@ -1,0 +1,318 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/Nirvanjha2004/notification-engine/internal/model"
+	"github.com/Nirvanjha2004/notification-engine/internal/repository"
+	"github.com/Nirvanjha2004/notification-engine/internal/template"
+	"github.com/go-chi/chi/v5"
+	"github.com/oklog/ulid/v2"
+)
+
+// Handler holds dependencies for the Ingestion API HTTP handlers.
+type Handler struct {
+	store    repository.Store
+	renderer template.Renderer
+	logger   *slog.Logger
+}
+
+// NewHandler creates a new HTTP Handler.
+func NewHandler(store repository.Store, renderer template.Renderer, logger *slog.Logger) *Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Handler{
+		store:    store,
+		renderer: renderer,
+		logger:   logger,
+	}
+}
+
+type upsertTemplateRequest struct {
+	ID              string        `json:"id"`
+	Name            string        `json:"name"`
+	Channel         model.Channel `json:"channel"`
+	SubjectTemplate string        `json:"subject_template"`
+	BodyTemplate    string        `json:"body_template"`
+}
+
+type createNotificationRequest struct {
+	Channel    model.Channel     `json:"channel"`
+	Recipient  string            `json:"recipient"`
+	TemplateID string            `json:"template_id"`
+	Variables  map[string]string `json:"variables"`
+	Subject    string            `json:"subject"`
+	Body       string            `json:"body"`
+}
+
+type createNotificationResponse struct {
+	NotificationID string                   `json:"notification_id"`
+	Status         model.NotificationStatus `json:"status"`
+	Deduplicated   bool                     `json:"deduplicated"`
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+// Healthz handles liveness checks.
+func (h *Handler) Healthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// Readyz handles readiness checks by pinging PostgreSQL.
+func (h *Handler) Readyz(w http.ResponseWriter, r *http.Request) {
+	if err := h.store.Ping(r.Context()); err != nil {
+		h.logger.Error("readiness check failed", "error", err)
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "database unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+// UpsertTemplate handles POST /api/v1/templates.
+func (h *Handler) UpsertTemplate(w http.ResponseWriter, r *http.Request) {
+	var req upsertTemplateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+
+	req.ID = strings.TrimSpace(req.ID)
+	req.Name = strings.TrimSpace(req.Name)
+	req.BodyTemplate = strings.TrimSpace(req.BodyTemplate)
+
+	if req.Name == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "name is required"})
+		return
+	}
+	if !req.Channel.IsValid() {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "channel must be one of: email, sms, webhook"})
+		return
+	}
+	if req.BodyTemplate == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "body_template is required"})
+		return
+	}
+	if req.ID == "" {
+		req.ID = "tpl_" + ulid.Make().String()
+	}
+
+	saved, err := h.store.UpsertTemplate(r.Context(), &model.Template{
+		ID:              req.ID,
+		Name:            req.Name,
+		Channel:         req.Channel,
+		SubjectTemplate: req.SubjectTemplate,
+		BodyTemplate:    req.BodyTemplate,
+	})
+	if err != nil {
+		h.logger.Error("failed to upsert template", "error", err, "template_id", req.ID)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to save template"})
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+// GetTemplate handles GET /api/v1/templates/{template_id}.
+func (h *Handler) GetTemplate(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "template_id")
+	tpl, err := h.store.GetTemplateByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, errorResponse{Error: "template not found"})
+			return
+		}
+		h.logger.Error("failed to get template", "error", err, "template_id", id)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to fetch template"})
+		return
+	}
+	writeJSON(w, http.StatusOK, tpl)
+}
+
+// ListTemplates handles GET /api/v1/templates.
+func (h *Handler) ListTemplates(w http.ResponseWriter, r *http.Request) {
+	templates, err := h.store.ListTemplates(r.Context())
+	if err != nil {
+		h.logger.Error("failed to list templates", "error", err)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to list templates"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"templates": templates})
+}
+
+// CreateNotification handles POST /api/v1/notifications.
+func (h *Handler) CreateNotification(w http.ResponseWriter, r *http.Request) {
+	var req createNotificationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+
+	req.Recipient = strings.TrimSpace(req.Recipient)
+	req.TemplateID = strings.TrimSpace(req.TemplateID)
+	req.Body = strings.TrimSpace(req.Body)
+
+	if !req.Channel.IsValid() {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "channel must be one of: email, sms, webhook"})
+		return
+	}
+	if req.Recipient == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "recipient is required"})
+		return
+	}
+	if req.TemplateID == "" && req.Body == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "either template_id or body is required"})
+		return
+	}
+
+	var idempotencyKey *string
+	if rawKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); rawKey != "" {
+		idempotencyKey = &rawKey
+		// Fast-path check before rendering/inserting (Redis gate will front this in Phase 2).
+		existing, err := h.store.GetNotificationByIdempotencyKey(r.Context(), rawKey)
+		if err == nil {
+			writeJSON(w, http.StatusAccepted, createNotificationResponse{
+				NotificationID: existing.ID,
+				Status:         existing.Status,
+				Deduplicated:   true,
+			})
+			return
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			h.logger.Error("failed idempotency lookup", "error", err)
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to process notification"})
+			return
+		}
+	}
+
+	var (
+		renderedSubject string
+		renderedBody    string
+		templateIDPtr   *string
+	)
+
+	if req.TemplateID != "" {
+		tpl, err := h.store.GetTemplateByID(r.Context(), req.TemplateID)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, errorResponse{Error: fmt.Sprintf("template %q not found", req.TemplateID)})
+				return
+			}
+			h.logger.Error("failed to load template", "error", err, "template_id", req.TemplateID)
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to load template"})
+			return
+		}
+		if tpl.Channel != req.Channel {
+			writeJSON(w, http.StatusBadRequest, errorResponse{
+				Error: fmt.Sprintf("template %q is for channel %q, not %q", tpl.ID, tpl.Channel, req.Channel),
+			})
+			return
+		}
+
+		renderedSubject, renderedBody, err = h.renderer.Render(tpl.SubjectTemplate, tpl.BodyTemplate, req.Variables)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		templateIDPtr = &tpl.ID
+	} else {
+		var err error
+		renderedSubject, renderedBody, err = h.renderer.Render(req.Subject, req.Body, req.Variables)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+	}
+
+	payloadBytes, err := json.Marshal(model.RenderedPayload{
+		TemplateID: req.TemplateID,
+		Subject:    renderedSubject,
+		Body:       renderedBody,
+		Variables:  req.Variables,
+	})
+	if err != nil {
+		h.logger.Error("failed to marshal rendered payload", "error", err)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to encode payload"})
+		return
+	}
+
+	notif := &model.Notification{
+		ID:              "ntf_" + ulid.Make().String(),
+		IdempotencyKey:  idempotencyKey,
+		Channel:         req.Channel,
+		Recipient:       req.Recipient,
+		TemplateID:      templateIDPtr,
+		RenderedPayload: payloadBytes,
+		Status:          model.StatusQueued,
+		RetryCount:      0,
+	}
+
+	created, err := h.store.CreateNotification(r.Context(), notif)
+	if err != nil {
+		if errors.Is(err, repository.ErrDuplicateIdempotencyKey) && idempotencyKey != nil {
+			existing, lookupErr := h.store.GetNotificationByIdempotencyKey(r.Context(), *idempotencyKey)
+			if lookupErr == nil {
+				writeJSON(w, http.StatusAccepted, createNotificationResponse{
+					NotificationID: existing.ID,
+					Status:         existing.Status,
+					Deduplicated:   true,
+				})
+				return
+			}
+		}
+		h.logger.Error("failed to create notification", "error", err)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to queue notification"})
+		return
+	}
+
+	h.logger.Info("notification queued",
+		"notification_id", created.ID,
+		"channel", created.Channel,
+		"api_key_present", r.Header.Get("X-API-Key") != "",
+	)
+
+	writeJSON(w, http.StatusAccepted, createNotificationResponse{
+		NotificationID: created.ID,
+		Status:         created.Status,
+		Deduplicated:   false,
+	})
+}
+
+// GetNotification handles GET /api/v1/notifications/{notification_id}.
+func (h *Handler) GetNotification(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "notification_id")
+	notif, err := h.store.GetNotificationByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, errorResponse{Error: "notification not found"})
+			return
+		}
+		h.logger.Error("failed to fetch notification", "error", err, "notification_id", id)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to fetch notification"})
+		return
+	}
+	writeJSON(w, http.StatusOK, notif)
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)) // 1 MiB limit
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
