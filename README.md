@@ -113,3 +113,14 @@ Both `ingestion-api` (`:8080/metrics`) and `worker` (`:9091/metrics`) expose Pro
 | `delivery_duration_seconds` | Histogram | `channel` | Downstream provider delivery latency |
 
 See [`docs/METRICS.md`](./docs/METRICS.md) for the complete metrics catalog, PromQL dashboard queries, and verification/benchmarking targets.
+
+## Verified Benchmarks
+
+Measured locally against live **PostgreSQL 16 + Redis 7 + RabbitMQ 3.13** using `k6`, `go test`, and `docker build` (full report & resume bullets in [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md)):
+
+| Metric | Verified Result |
+| :--- | :--- |
+| **Zero Duplicate Deliveries (5,000-req Retry Storm)** | **0.00% duplicates** (`500` unique rows in Postgres, `4,500` deduplicated in Redis in `2.4s`, **~2,083 req/sec**) |
+| **Sustained End-to-End Throughput (100 VUs)** | **1,520 req/sec** (`27,798 / 27,798` requests succeeded, **0.00% failure rate**) |
+| **Delivery Reliability Under 20% Outages** | **100.0% eventual delivery** (`100/100` delivered across `124` attempts via exponential backoff + jitter) |
+| **Multi-Stage Distroless Container Size** | **26.1 MB** (`worker`), **28.5 MB** (`template-svc`), **45.5 MB** (`ingestion-api`) — up to **96.8% smaller** than standard `golang` (~820 MB) |
