@@ -100,3 +100,16 @@ kubectl apply -f k8s/
 ```bash
 k6 run loadtest/k6_loadtest.js
 ```
+
+## Observability & Metrics
+
+Both `ingestion-api` (`:8080/metrics`) and `worker` (`:9091/metrics`) expose Prometheus metrics:
+
+| Metric | Type | Labels | Purpose |
+| :--- | :--- | :--- | :--- |
+| `notifications_ingested_total` | Counter | `channel`, `deduplicated` | Accepted notifications & duplicate retry blocks |
+| `notifications_delivered_total` | Counter | `channel`, `status` | Terminal delivery outcomes (`delivered`, `failed_dlq`) |
+| `notification_retries_total` | Counter | `channel` | Exponential backoff retry attempts |
+| `delivery_duration_seconds` | Histogram | `channel` | Downstream provider delivery latency |
+
+See [`docs/METRICS.md`](./docs/METRICS.md) for the complete metrics catalog, PromQL dashboard queries, and verification/benchmarking targets.

@@ -2,6 +2,11 @@
 
 All notable changes, TDD milestones, and fixes across all 5 phases are documented here.
 
+## [Docs] — Metrics & Observability Documentation
+### Added
+- `docs/METRICS.md`: Full Prometheus metrics catalog, sample exposition output, Grafana/alerting PromQL queries, and verification/benchmarking table.
+- Added an Observability & Metrics summary section to `README.md` linking to `docs/METRICS.md`.
+
 ## [Phase 5] — Docker, Kubernetes, Observability & k6 Load Testing
 ### Added
 - `internal/metrics`: Prometheus registry exposing `notifications_ingested_total`, `notifications_delivered_total`, `notification_retries_total`, and `delivery_duration_seconds` on `/metrics`.
